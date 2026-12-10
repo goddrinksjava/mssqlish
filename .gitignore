@@ -1,0 +1,12 @@
+# Odin build artefacts
+*.exe
+*.pdb
+*.bin
+*.dll
+*.so
+*.dylib
+
+# Editor and OS noise
+*.swp
+*~
+.DS_Store
