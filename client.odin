@@ -1,8 +1,9 @@
 package mssqlish
 
-import "core:c"
 import "base:runtime"
+import "core:c"
 import "core:mem"
+import "core:nbio"
 import "core:time"
 
 // Client_Make_Error is what client_make can fail with: one of its own failures
@@ -18,17 +19,20 @@ Client_Make_Error :: union {
 // rejected, and the bundled libtdsproto matches this package, so
 // Version_Mismatch only appears when a build links a different libtdsproto.
 Client_Make_Failure :: enum u8 {
-	Unknown,          // the core refused the state or a buffer this build handed it
+	Unknown, // the core refused the state or a buffer this build handed it
 	Version_Mismatch, // the linked libtdsproto is not the one this package was built for
+	Invalid_Argument,
 }
 
 // Client is one connection: a C core, its buffers, a socket and a FIFO of
 // requests. It runs one request at a time; create one Client per concurrent
 // request (or let a Pool do it).
 Client :: struct {
-	/* one C core, its buffers, a socket and a request queue */
-	core:   ^ABI_Core,
-	memory: []byte, // the core's state and every buffer, one allocation
+	core:     ^ABI_Core, // one C core, its buffers, a socket and a request queue
+	memory:   []byte, // the core's state and every buffer, one allocation
+	timeout:  Maybe(time.Duration), // nil -> no default; Some(0) -> no timeout; Some(d) -> default deadline.
+	resolver: DNS_Resolver,
+	loop:     ^nbio.Event_Loop, // nil -> the current thread's loop
 }
 
 // client_make allocates the client and its buffers; it starts no connection and
@@ -36,18 +40,19 @@ Client :: struct {
 // refuses the state or a buffer this package hands it. A buffer size below its
 // minimum is raised to it (see Buffer_Sizes), so a buffer size never fails the
 // call. `client_destroy` frees it.
-client_make    :: proc(cfg: Config, allocator: mem.Allocator) -> (client: Client, err: Client_Make_Error) {
+client_make :: proc(
+	cfg: Config,
+	allocator: mem.Allocator,
+) -> (
+	client: Client,
+	err: Client_Make_Error,
+) {
 	sizes := resolve_buffers(cfg)
 	state_cap := int(tdsp_state_size())
 
-	// One allocation holds the core's state followed by every buffer, so the
-	// client is freed in one step. The block starts ABI_STATE_ALIGN-aligned (the
-	// allocator's contract) and each region advances the offset by its size
-	// rounded up, so every region starts aligned whatever its size is: a size
-	// never has to be a multiple of the alignment, only the advance does. The 8
-	// covers TDSP_ALIGN for the state and the pointer alignment `values` requires.
-	total :=
-		region_cap(state_cap) +
+	state_region_size := region_cap(state_cap)
+
+	buffers_region_size :=
 		region_cap(sizes.input) +
 		region_cap(sizes.output) +
 		region_cap(sizes.values) +
@@ -55,6 +60,21 @@ client_make    :: proc(cfg: Config, allocator: mem.Allocator) -> (client: Client
 		region_cap(TDSP_NULLS_BYTES) +
 		region_cap(DIAG_BYTES) +
 		region_cap(ENV_BYTES)
+
+	cfg_strings_region_size :=
+		region_cap(len(cfg.host)) +
+		region_cap(len(cfg.user)) +
+		region_cap(len(cfg.password)) +
+		region_cap(len(cfg.database)) +
+		region_cap(len(cfg.app_name))
+
+	// One allocation holds the core's state followed by every buffer, so the
+	// client is freed in one step. The block starts ABI_STATE_ALIGN-aligned (the
+	// allocator's contract) and each region advances the offset by its size
+	// rounded up, so every region starts aligned whatever its size is: a size
+	// never has to be a multiple of the alignment, only the advance does. The 8
+	// covers TDSP_ALIGN for the state and the pointer alignment `values` requires.
+	total := state_region_size + buffers_region_size + cfg_strings_region_size
 
 	memory := mem.alloc_bytes_non_zeroed(total, ABI_STATE_ALIGN, allocator) or_return
 	defer if err != nil {
@@ -74,17 +94,22 @@ client_make    :: proc(cfg: Config, allocator: mem.Allocator) -> (client: Client
 		return {}, Client_Make_Failure.Unknown
 	}
 
-	if !install_buffers(core, memory[region_cap(state_cap):], sizes) {
+	if !install_buffers(core, memory[state_region_size:], sizes) {
 		return {}, Client_Make_Failure.Unknown
 	}
 
-	tdsp_set_str(core, .Host, raw_data(cfg.host), len(cfg.host))
-	tdsp_set_str(core, .User, raw_data(cfg.user), len(cfg.user))
-	tdsp_set_str(core, .Password, raw_data(cfg.password), len(cfg.password))
-	tdsp_set_str(core, .Database, raw_data(cfg.database), len(cfg.database))
-	tdsp_set_str(core, .Appname, raw_data(cfg.app_name), len(cfg.app_name))
+	if !install_config(core, memory[state_region_size + buffers_region_size:], cfg) {
+		return {}, Client_Make_Failure.Invalid_Argument
+	}
 
-	return Client{core = core, memory = memory}, nil
+	return Client {
+			core = core,
+			memory = memory,
+			timeout = cfg.timeout,
+			resolver = cfg.resolver,
+			loop = cfg.loop,
+		},
+		nil
 }
 
 // The diagnostic buffers are not configurable: their content has a small known
@@ -94,6 +119,8 @@ client_make    :: proc(cfg: Config, allocator: mem.Allocator) -> (client: Client
 DIAG_BYTES :: 8 * 1024
 @(private)
 ENV_BYTES :: 1 * 1024
+@(private)
+PACKET_SIZE :: 4 * 1024
 
 // resolve_buffers fills in the default a zero field asks for and raises every
 // capacity to the core's minimum, so a buffer size is never a failure. `output`
@@ -101,18 +128,13 @@ ENV_BYTES :: 1 * 1024
 // size.
 @(private)
 resolve_buffers :: proc(cfg: Config) -> Buffer_Sizes {
-	packet_size := int(cfg.packet_size)
-	if packet_size == 0 {
-		packet_size = 4096 // the core's default
-	}
-
 	input := cfg.buffers.input
 	if input == 0 {
 		input = 32 * 1024
 	}
 	output := cfg.buffers.output
 	if output == 0 {
-		output = 8 * 1024
+		output = PACKET_SIZE * 2
 	}
 	values := cfg.buffers.values
 	if values == 0 {
@@ -121,8 +143,8 @@ resolve_buffers :: proc(cfg: Config) -> Buffer_Sizes {
 
 	values_min :: max(FIXED_INLINE_MAX, VAR_CELL_BYTES)
 	return Buffer_Sizes {
-		input  = max(input, IN_MIN),
-		output = max(output, packet_size),
+		input = max(input, IN_MIN),
+		output = max(output, PACKET_SIZE),
 		values = max(values, values_min),
 	}
 }
@@ -186,24 +208,64 @@ install_config :: proc(core: ^ABI_Core, memory: []byte, cfg: Config) -> bool {
 		at += region_cap(str_cfg_len)
 
 		mem.copy(raw_data(buf), raw_data(str_cfg.value), len(buf))
-		if tdsp_set_str(core, .Host, raw_data(buf), len(buf)) != .OK {
+		if tdsp_set_str(core, str_cfg.which, raw_data(buf), len(buf)) != .OK {
 			return false
 		}
 	}
+
+	U32_Config :: struct {
+		which: ABI_Option,
+		value: u32,
+	}
+	u32_configs := []U32_Config {
+		{.Port, u32(cfg.port)},
+		{.Encrypt, u32(cfg.encrypt)},
+		{.Auth, u32(cfg.auth)},
+		{.Packet_Size, PACKET_SIZE},
+	}
+
+	for u32_cfg in u32_configs {
+		if tdsp_set_u32(core, u32_cfg.which, u32_cfg.value) != .OK {
+			return false
+		}
+	}
+
 	return true
 }
 
 // client_destroy closes the connection and frees the client.
 client_destroy :: proc(c: ^Client)
 
+Client_Connect_Error :: union {
+	Client_Make_Failure,
+}
+
+Client_Connect_Failure :: enum u8 {
+	Unknown,
+}
+
 // client_connect starts connecting now (dial, TLS, login), without waiting for a
 // request. Idempotent while connected or connecting. A Pool calls it for every
 // connection it manages; a standalone client may call it to pre-warm, otherwise
 // the first request connects.
-client_connect :: proc(c: ^Client) -> (err: Error)
+client_connect :: proc(c: ^Client, allocator: mem.Allocator) -> (err: Client_Connect_Error) {
+
+	rc := tdsp_connect(c.core)
+	if (rc != .OK) {
+		return .Unknown
+	}
+
+	nbio.next_tick_poly2(c, allocator, client_start, c.loop)
+	return nil
+}
+
+client_start :: proc(_: ^nbio.Operation, c: ^Client, allocator: mem.Allocator) {
+	c.resolver.lookup(c.resolver.data, {allocator = c.})
+}
+
 // client_close closes the connection and keeps the client; the next request
 // dials again.
-client_close   :: proc(c: ^Client)
+client_close :: proc(c: ^Client)
 
 // Request_ID identifies a queued or in-flight request, for client_cancel.
 Request_ID :: distinct u64
@@ -213,21 +275,53 @@ Request_ID :: distinct u64
 // for a large temporary freed before done (a row reassembled across fills, a
 // decode buffer). An arena is fine; passing the same bump arena as both keeps
 // the temporary until that arena is reset.
-client_exec    :: proc(c: ^Client, sql: string, h: Handler, allocator: mem.Allocator, transient: mem.Allocator, timeout: Maybe(time.Duration) = nil) -> (id: Request_ID, err: Error)
+client_exec :: proc(
+	c: ^Client,
+	sql: string,
+	h: Handler,
+	allocator: mem.Allocator,
+	transient: mem.Allocator,
+	timeout: Maybe(time.Duration) = nil,
+) -> (
+	id: Request_ID,
+	err: Error,
+)
 // client_rpc queues a procedure call by name.
-client_rpc     :: proc(c: ^Client, proc_name: string, params: ^Params, h: Handler, allocator: mem.Allocator, transient: mem.Allocator, timeout: Maybe(time.Duration) = nil) -> (id: Request_ID, err: Error)
+client_rpc :: proc(
+	c: ^Client,
+	proc_name: string,
+	params: ^Params,
+	h: Handler,
+	allocator: mem.Allocator,
+	transient: mem.Allocator,
+	timeout: Maybe(time.Duration) = nil,
+) -> (
+	id: Request_ID,
+	err: Error,
+)
 // client_rpc_id queues a procedure call by its numeric id.
-client_rpc_id  :: proc(c: ^Client, proc_id: u16, params: ^Params, h: Handler, allocator: mem.Allocator, transient: mem.Allocator, timeout: Maybe(time.Duration) = nil) -> (id: Request_ID, err: Error)
+client_rpc_id :: proc(
+	c: ^Client,
+	proc_id: u16,
+	params: ^Params,
+	h: Handler,
+	allocator: mem.Allocator,
+	transient: mem.Allocator,
+	timeout: Maybe(time.Duration) = nil,
+) -> (
+	id: Request_ID,
+	err: Error,
+)
 // client_cancel removes a queued request or cancels the in-flight one; it is a
 // no-op once the request has finished.
-client_cancel  :: proc(c: ^Client, id: Request_ID) -> (err: Error)
+client_cancel :: proc(c: ^Client, id: Request_ID) -> (err: Error)
 
 // Row_Handler receives complete rows as Row: every value, text and binary
 // included, is copied into the request arena, a MAX value too. The arena grows
 // as needed, so a row is complete by definition and this path never streams.
 // Typed_Handler is the same path, mapped into a struct.
 Row_Handler :: struct {
-	data: rawptr, // the caller's user data, passed to every callback
+	data:    rawptr, // the caller's user data, passed to every callback
 
 	// Optional: once per result set, after its columns are known, before its
 	// rows. nil skips the notification.
@@ -272,12 +366,12 @@ Row_Decoder :: struct {
 // when the shape is the same. A MAX value is copied into the request arena,
 // which grows as needed, as on the Row path.
 Typed_Handler :: struct {
-	data: rawptr, // the caller's user data, passed to every callback
+	data:    rawptr, // the caller's user data, passed to every callback
 
 	// sets maps result set i into sets[i]. A set past the slice, or an entry whose
 	// row_type is zero, is consumed and ignored (its columns still fire); extra
 	// entries past the number of sets are ignored.
-	sets: []Typed_Set,
+	sets:    []Typed_Set,
 
 	// Optional: once per result set, after its columns are known, before its
 	// rows. nil skips the notification.
@@ -312,20 +406,20 @@ Typed_Set :: struct {
 
 	// codec, when set, is a codec value (see "Codec") overriding fields of
 	// row_type, as `fetch_all` takes one. nil maps every field by its own type.
-	codec: any,
+	codec:    any,
 
 	// decode, when set, fills each row itself. Its `bind` fires once per set,
 	// then `decode` per row with an any over the row_type value; `row` follows.
 	// Reflection and `codec` are not used. A zero decode uses the reflection
 	// mapper.
-	decode: Row_Decoder,
+	decode:   Row_Decoder,
 }
 
 // Cells_Handler walks a fill without copying: cells are views into the client's
 // buffers, valid only inside the callback. It is the only shape that streams,
 // because a streamed value does not fit in a cell.
 Cells_Handler :: struct {
-	data: rawptr, // the caller's user data, passed to every callback
+	data:    rawptr, // the caller's user data, passed to every callback
 
 	// Optional: once per result set, after its columns are known, before its
 	// cells. nil skips the notification.
@@ -355,15 +449,19 @@ Cells_Handler :: struct {
 }
 
 // Handler is one of the three shapes; exactly one member is set.
-Handler :: union { Row_Handler, Typed_Handler, Cells_Handler }
+Handler :: union {
+	Row_Handler,
+	Typed_Handler,
+	Cells_Handler,
+}
 
 // Result is one request's totals, delivered to `done` and carried by `Rows` and
 // the reflection results.
 Result :: struct {
-	affected: i64,             // the last DONE's row count
-	rows:     int,             // rows delivered
-	sets:     int,             // result sets seen
-	stopped:  bool,            // a handler returned false
+	affected: i64, // the last DONE's row count
+	rows:     int, // rows delivered
+	sets:     int, // result sets seen
+	stopped:  bool, // a handler returned false
 	errors:   []Server_Message, // the server's ERROR tokens, in order
 }
 
@@ -372,6 +470,6 @@ Result :: struct {
 Return_Value :: struct {
 	name:   string,
 	output: bool, // false for the procedure's return status
-	status: i32,  // the value when !output
+	status: i32, // the value when !output
 	cell:   Cell, // copied into the request arena
 }

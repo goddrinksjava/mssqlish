@@ -34,7 +34,6 @@ Config :: struct {
 	// drops an endpoint, and it is ignored for an IP literal.
 	prefer: Address_Preference, // .Any
 
-	packet_size: u16,          // 0 -> 4096; 512..32767
 	buffers:     Buffer_Sizes, // zero fields -> defaults below
 	// nil -> no default; Some(0) -> no timeout; Some(d) -> default deadline.
 	timeout: Maybe(time.Duration),
